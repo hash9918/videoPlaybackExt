@@ -59,6 +59,8 @@
 
   const MIN_RATE = 0.0625;
   const MAX_RATE = 16;
+  const RATE_GUARD_WINDOW_MS = 500;
+  const MAX_RATE_GUARD_FIXES = 8;
 
   // The player is not instantly ready after navigation (no video data, no
   // quality list, ads playing). Applying is driven by player and navigation
@@ -82,6 +84,7 @@
   const state = {
     settings: null, // null until INIT arrives from content.js
     videoId: null,
+    targetSpeed: null, // active speed enforced on the current video
     speedDone: false, // true once applied, or once the user overrode it
     qualityDone: false,
     manualSpeed: false, // user picked a speed for this video via the popup
@@ -89,7 +92,16 @@
     attempts: 0, // retry index within the current run
     runs: 0, // event-triggered runs for the current video
     timer: null,
+    observedPlayer: null,
+    adObserver: null,
   };
+
+  const nativePlaybackRateDesc = Object.getOwnPropertyDescriptor(
+    HTMLMediaElement.prototype,
+    'playbackRate'
+  );
+  let isApplyingInternalRate = false;
+  const rateGuard = { windowStart: 0, fixes: 0 };
 
   // --------------------------------------------------------------------
   // Small helpers
@@ -137,14 +149,132 @@
   // Speed
   // --------------------------------------------------------------------
 
-  function setRate(player, rate) {
-    safe(() => player.setPlaybackRate(rate));
-    // Some YouTube builds clamp or ignore unusual values. Fall back to the
-    // underlying <video> element so the requested rate really takes effect.
-    const video = player.querySelector('video');
-    if (video && video.playbackRate !== rate) {
-      video.playbackRate = rate;
+  function readVideoRate(video) {
+    if (nativePlaybackRateDesc && typeof nativePlaybackRateDesc.get === 'function') {
+      return safe(() => nativePlaybackRateDesc.get.call(video), null);
     }
+    return safe(() => video.playbackRate, null);
+  }
+
+  function writeVideoRate(video, rate) {
+    isApplyingInternalRate = true;
+    try {
+      safe(() => {
+        video.defaultPlaybackRate = rate;
+      });
+      if (nativePlaybackRateDesc && typeof nativePlaybackRateDesc.set === 'function') {
+        nativePlaybackRateDesc.set.call(video, rate);
+      } else {
+        video.playbackRate = rate;
+      }
+    } catch (_) {
+      /* ignore if media element rejects changes */
+    } finally {
+      isApplyingInternalRate = false;
+    }
+  }
+
+  function shouldEnforceSpeedForVideo(video) {
+    if (state.targetSpeed === null) return false;
+    const player = getPlayer();
+    if (!player || !player.contains(video) || isAdShowing(player)) return false;
+    return true;
+  }
+
+  /**
+   * Intercepts YouTube's internal playbackRate resets (e.g. clamping >2x on
+   * non-Premium accounts or >3x on Premium) while leaving ads and other
+   * media elements untouched.
+   */
+  function installPlaybackRateGuard() {
+    if (
+      !nativePlaybackRateDesc ||
+      !nativePlaybackRateDesc.configurable ||
+      typeof nativePlaybackRateDesc.get !== 'function' ||
+      typeof nativePlaybackRateDesc.set !== 'function'
+    ) {
+      return;
+    }
+
+    safe(() => {
+      Object.defineProperty(HTMLMediaElement.prototype, 'playbackRate', {
+        configurable: true,
+        enumerable: nativePlaybackRateDesc.enumerable,
+        get() {
+          return nativePlaybackRateDesc.get.call(this);
+        },
+        set(value) {
+          if (!isApplyingInternalRate && shouldEnforceSpeedForVideo(this)) {
+            const current = nativePlaybackRateDesc.get.call(this);
+            if (typeof current !== 'number' || Math.abs(current - state.targetSpeed) >= 0.001) {
+              nativePlaybackRateDesc.set.call(this, state.targetSpeed);
+            }
+            return;
+          }
+          return nativePlaybackRateDesc.set.call(this, value);
+        },
+      });
+    });
+  }
+
+  function enforceVideoSpeed(video, isRateChangeEvent = false) {
+    if (!shouldEnforceSpeedForVideo(video)) return;
+    const current = readVideoRate(video);
+    if (typeof current === 'number' && Math.abs(current - state.targetSpeed) < 0.001) return;
+
+    if (isRateChangeEvent) {
+      const now = Date.now();
+      if (now - rateGuard.windowStart > RATE_GUARD_WINDOW_MS) {
+        rateGuard.windowStart = now;
+        rateGuard.fixes = 0;
+      }
+      if (rateGuard.fixes >= MAX_RATE_GUARD_FIXES) return;
+      rateGuard.fixes += 1;
+    }
+
+    writeVideoRate(video, state.targetSpeed);
+  }
+
+  function getAvailableRates(player) {
+    const rates = safe(() => player.getAvailablePlaybackRates(), null);
+    return Array.isArray(rates) ? rates : [];
+  }
+
+  function isNativeRate(player, rate) {
+    const rates = getAvailableRates(player);
+    if (rates.length > 0) {
+      return rates.some((r) => Math.abs(r - rate) < 0.001);
+    }
+    // Before the rate list is ready, only pass <= 2x to YouTube's player API
+    // so higher rates are never clamped down early.
+    return rate <= 2;
+  }
+
+  function setRate(player, rate) {
+    // Only invoke YouTube's player API for rates it natively offers; calling it
+    // with higher rates (e.g. >2x free or >3x Premium) makes YouTube clamp and
+    // fight the <video> element's playbackRate.
+    if (isNativeRate(player, rate)) {
+      safe(() => player.setPlaybackRate(rate));
+    }
+    const video = player.querySelector('video');
+    if (!video) return false;
+    writeVideoRate(video, rate);
+    return true;
+  }
+
+  function getCurrentSpeed(player) {
+    const video = player.querySelector('video');
+    if (video && !isAdShowing(player)) {
+      const videoRate = readVideoRate(video);
+      if (typeof videoRate === 'number' && Number.isFinite(videoRate)) {
+        return videoRate;
+      }
+    }
+    if (!isAdShowing(player) && state.targetSpeed !== null) {
+      return state.targetSpeed;
+    }
+    return safe(() => player.getPlaybackRate(), null);
   }
 
   /**
@@ -201,8 +331,9 @@
       if (isMusic) rate = 1.0;
     }
 
-    setRate(player, rate);
-    return true;
+    state.targetSpeed = rate;
+    ensureAdObserver(player);
+    return setRate(player, rate);
   }
 
   // --------------------------------------------------------------------
@@ -294,6 +425,23 @@
     attempt();
   }
 
+  function ensureAdObserver(player) {
+    if (state.observedPlayer === player) return;
+    if (state.adObserver) state.adObserver.disconnect();
+    state.observedPlayer = player;
+    let wasAd = isAdShowing(player);
+    state.adObserver = new MutationObserver(() => {
+      const nowAd = isAdShowing(player);
+      if (wasAd && !nowAd) {
+        const video = player.querySelector('video');
+        if (video) enforceVideoSpeed(video);
+        onVideoContext();
+      }
+      wasAd = nowAd;
+    });
+    state.adObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
+  }
+
   /**
    * Called on every signal that the video may have changed (navigation
    * events, media events, settings arriving). Cheap when nothing changed.
@@ -303,9 +451,12 @@
     const id = player && getVideoId(player);
     if (!id) return; // player not ready; a later event will call us again
 
+    ensureAdObserver(player);
+
     if (id !== state.videoId) {
       // New video: forget manual overrides and start fresh.
       state.videoId = id;
+      state.targetSpeed = null;
       state.speedDone = false;
       state.qualityDone = false;
       state.manualSpeed = false;
@@ -338,6 +489,9 @@
       state.manualQuality = false;
       state.speedDone = false;
       state.qualityDone = false;
+      if (!state.settings.autoYouTubeEnabled) {
+        state.targetSpeed = null;
+      }
     } else {
       // Only default values changed (for example "save as default" in the
       // popup): keep this video's manual overrides, update the rest.
@@ -361,8 +515,12 @@
 
     state.speedDone = true; // the manual choice wins for this video
     state.manualSpeed = true;
+    state.targetSpeed = rate;
+    ensureAdObserver(player);
     setRate(player, rate);
-    return { ok: true, mode: 'youtube', speed: safe(() => player.getPlaybackRate(), rate) };
+    const video = player.querySelector('video');
+    const appliedSpeed = (video && readVideoRate(video)) ?? getCurrentSpeed(player) ?? rate;
+    return { ok: true, mode: 'youtube', speed: appliedSpeed };
   }
 
   function handleSetQuality(payload) {
@@ -402,7 +560,7 @@
       mode: 'youtube',
       playerFound: true,
       videoId,
-      speed: safe(() => player.getPlaybackRate(), null),
+      speed: getCurrentSpeed(player),
       quality: safe(() => player.getPlaybackQuality(), null),
       availableQualities: safe(() => player.getAvailableQualityLevels(), []).filter((q) =>
         QUALITY_LEVELS.includes(q)
@@ -465,14 +623,67 @@
   );
   window.addEventListener('yt-page-data-updated', onVideoContext, true);
 
+  installPlaybackRateGuard();
+
+  // Yield to explicit user speed changes inside YouTube's own player UI or shortcuts.
+  document.addEventListener(
+    'click',
+    (event) => {
+      if (!event.isTrusted || state.targetSpeed === null) return;
+      const item = event.target && event.target.closest && event.target.closest('.ytp-menuitem');
+      if (!item || !item.closest('.ytp-settings-menu')) return;
+      const labelEl = item.querySelector('.ytp-menuitem-label');
+      const label = (labelEl ? labelEl.textContent : '').trim();
+      if (/^(normal|custom|\d+(?:\.\d+)?x?)$/i.test(label)) {
+        state.targetSpeed = null;
+        state.manualSpeed = true;
+        state.speedDone = true;
+      }
+    },
+    true
+  );
+
+  document.addEventListener(
+    'keydown',
+    (event) => {
+      if (!event.isTrusted || state.targetSpeed === null || !event.shiftKey) return;
+      if (event.key !== '<' && event.key !== '>') return;
+      const target = event.target;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      state.targetSpeed = null;
+      state.manualSpeed = true;
+      state.speedDone = true;
+    },
+    true
+  );
+
   // Media events do not bubble. Also covers the first full page load, which
   // fires no navigation event.
-  const onMediaEvent = (event) => {
-    if (event.target && event.target.tagName === 'VIDEO') onVideoContext();
+  const onMediaContextEvent = (event) => {
+    if (!event.target || event.target.tagName !== 'VIDEO') return;
+    enforceVideoSpeed(event.target);
+    onVideoContext();
   };
-  document.addEventListener('loadedmetadata', onMediaEvent, true);
-  document.addEventListener('canplay', onMediaEvent, true);
-  document.addEventListener('playing', onMediaEvent, true);
+  document.addEventListener('loadedmetadata', onMediaContextEvent, true);
+  document.addEventListener('canplay', onMediaContextEvent, true);
+  document.addEventListener('playing', onMediaContextEvent, true);
+
+  const onMediaSpeedEvent = (event) => {
+    if (!event.target || event.target.tagName !== 'VIDEO') return;
+    enforceVideoSpeed(event.target, event.type === 'ratechange');
+  };
+  document.addEventListener('loadeddata', onMediaSpeedEvent, true);
+  document.addEventListener('play', onMediaSpeedEvent, true);
+  document.addEventListener('seeked', onMediaSpeedEvent, true);
+  document.addEventListener('ratechange', onMediaSpeedEvent, true);
 
   // Tell content.js we are alive so it (re)sends the settings.
   postToContent('READY', null, null);

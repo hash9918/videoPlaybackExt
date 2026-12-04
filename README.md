@@ -6,6 +6,7 @@ A lightweight Chrome extension (Manifest V3) to control HTML5 video playback spe
 
 ### YouTube Auto-Mode (`www.youtube.com`)
 - **Automatic speed & quality defaults**: Applies your saved playback speed (default `1.5x`) and video quality (default `1080p`) on page load and across YouTube SPA navigations.
+- **Speed limit override (no Premium required)**: Overrides YouTube's `2.0x` limit (free accounts) and `3.0x` limit (YouTube Premium), supporting presets up to `6.0x` (`3.5x`, `4.0x`, `5.0x`, `6.0x`) directly on the HTML5 player without YouTube snapping the speed back.
 - **Smart music slowdown**: Detects music videos (via ` - Topic` artist channels, `musicVideoType`, or the `Music` category) and plays them at `1.0x` automatically.
 - **Quality fallback**: Picks your target resolution if available, or falls back to the highest available resolution below it (`2160p` -> `1440p` -> `1080p` -> `720p` -> `480p` -> `360p` -> `240p` -> `144p`). Choosing **Auto** stops forcing a quality starting from the next video.
 - **Ad-aware**: Avoids altering playback speed or quality while an ad is playing and applies your defaults once the main video starts.
@@ -13,7 +14,7 @@ A lightweight Chrome extension (Manifest V3) to control HTML5 video playback spe
 
 ### Manual Tab Control (All Other Sites)
 - **On-demand injection**: No background script runs on non-YouTube pages (including `music.youtube.com`). Opening the popup injects the controller into the active tab only when needed.
-- **Speed presets**: `0.5x`, `1.0x`, `1.25x`, `1.5x`, `1.75x`, `2.0x`, `2.5x`, and `3.0x`.
+- **Speed presets**: `0.5x`, `1.0x`, `1.25x`, `1.5x`, `1.75x`, `2.0x`, `2.5x`, `3.0x`, `3.5x`, `4.0x`, `5.0x`, and `6.0x`.
 - **Dynamic video & rate-reset protection**: Watches for videos added dynamically after page load and guards against players that briefly reset `playbackRate` on load or play (up to 3 corrections within a 1.5s window per video). Speed state is per-tab in memory and resets on a full page reload.
 - **Embedded players**: Injects into accessible iframes on the page. When a page contains cross-origin embedded players, the popup offers an optional **Allow all sites** button to grant `<all_urls>` access.
 
