@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Video Speed Controller</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+
+  <!-- 1. Context-aware header: badge text is set by popup.js from the active tab's URL -->
+  <header class="header">
+    <h1 class="title">Video Speed</h1>
+    <span id="mode-badge" class="badge" data-mode="loading">Detecting…</span>
+  </header>
+  <p id="site-line" class="site-line"></p>
+
+  <!-- 2. YouTube default settings (global; saved to chrome.storage.sync) -->
+  <section class="card" aria-labelledby="yt-defaults-heading">
+    <h2 id="yt-defaults-heading" class="card-title">YouTube defaults</h2>
+
+    <label class="row" id="auto-row">
+      <span class="row-text">
+        <span class="row-title">Enable YouTube auto-defaults</span>
+        <span class="row-desc" id="auto-desc">Apply 1.5x and 1080p on youtube.com</span>
+      </span>
+      <span class="switch">
+        <input type="checkbox" id="auto-toggle" role="switch">
+        <span class="track" aria-hidden="true"></span>
+      </span>
+    </label>
+
+    <label class="row" id="smart-row">
+      <span class="row-text">
+        <span class="row-title">Smart music slowdown</span>
+        <span class="row-desc">Play music videos at 1.0x instead</span>
+      </span>
+      <span class="switch">
+        <input type="checkbox" id="smart-toggle" role="switch">
+        <span class="track" aria-hidden="true"></span>
+      </span>
+    </label>
+  </section>
+
+  <!-- 3. Live player controls (work on the active tab) -->
+  <section class="card" aria-labelledby="speed-heading">
+    <h2 id="speed-heading" class="card-title">Playback speed</h2>
+
+    <div id="speed-grid" class="speed-grid" role="group" aria-label="Playback speed">
+      <button type="button" data-speed="0.5">0.5x</button>
+      <button type="button" data-speed="1">1.0x</button>
+      <button type="button" data-speed="1.25">1.25x</button>
+      <button type="button" data-speed="1.5">1.5x</button>
+      <button type="button" data-speed="1.75">1.75x</button>
+      <button type="button" data-speed="2">2.0x</button>
+      <button type="button" data-speed="2.5">2.5x</button>
+      <button type="button" data-speed="3">3.0x</button>
+    </div>
+
+    <!-- YouTube only: also store the chosen speed/quality as the new default -->
+    <label class="check" id="save-default-row" hidden>
+      <input type="checkbox" id="save-default">
+      <span>Also save as my YouTube default</span>
+    </label>
+
+    <h2 class="card-title quality-title"><label for="quality-select">Video quality</label></h2>
+    <select id="quality-select" class="select">
+      <option value="" disabled hidden>Select quality</option>
+      <option value="hd2160">2160p (4K)</option>
+      <option value="hd1440">1440p</option>
+      <option value="hd1080">1080p</option>
+      <option value="hd720">720p</option>
+      <option value="large">480p</option>
+      <option value="medium">360p</option>
+      <option value="auto">Auto</option>
+    </select>
+    <p id="quality-note" class="note" hidden>Quality control available on YouTube only</p>
+  </section>
+
+  <p id="status" class="status" role="status" aria-live="polite"></p>
+
+  <!-- Shown only when a page looks like it has embedded players (other frames) -->
+  <div id="embed-row" class="embed-row" hidden>
+    <span>Embedded players need extra access.</span>
+    <button type="button" id="embed-grant" class="link-btn">Allow all sites</button>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

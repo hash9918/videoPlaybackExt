@@ -1,0 +1,141 @@
+/**
+ * youtube_bridge.js: ISOLATED world, https://www.youtube.com/* (top frame).
+ *
+ * Registered statically in manifest.json, so YouTube auto-mode works without
+ * the popup ever being opened. This is the only content script that runs
+ * automatically, and only on www.youtube.com.
+ *
+ * It exists because the MAIN-world script (youtube_inject.js) can call
+ * YouTube's player API but cannot use chrome.* APIs. The bridge:
+ *   - reads settings from chrome.storage.sync and hands them to
+ *     youtube_inject.js through window.postMessage (INIT), and again
+ *     whenever they change (SETTINGS_UPDATED), so open YouTube tabs react
+ *     immediately when a toggle is flipped in the popup;
+ *   - forwards popup messages (SET_SPEED / SET_QUALITY / GET_STATE) to
+ *     youtube_inject.js and relays the reply back to the popup.
+ *
+ * Non-YouTube sites, including music.youtube.com, are handled by
+ * content.js, which the popup injects on demand.
+ *
+ * Messages accepted from the popup (chrome.tabs.sendMessage):
+ *   { type: 'SET_SPEED',   value: <number> }
+ *   { type: 'SET_QUALITY', value: 'hd1080' | 'hd720' | ... }
+ *   { type: 'GET_STATE' }
+ *
+ * Storage keys (chrome.storage.sync): autoYouTubeEnabled, smartMusicEnabled,
+ * defaultSpeed, defaultQuality.
+ */
+(() => {
+  'use strict';
+
+  if (window !== window.top) return; // top frame only
+  if (window.__vscBridgeLoaded) return;
+  window.__vscBridgeLoaded = true;
+
+  // --------------------------------------------------------------------
+  // Constants
+  // --------------------------------------------------------------------
+
+  const DEFAULT_SETTINGS = Object.freeze({
+    autoYouTubeEnabled: true,
+    smartMusicEnabled: true,
+    defaultSpeed: 1.5,
+    defaultQuality: 'hd1080',
+  });
+
+  // Envelope tags for the window.postMessage bridge (content <-> MAIN world).
+  const MSG_FROM_CONTENT = 'VSC_CONTENT';
+  const MSG_FROM_PAGE = 'VSC_PAGE';
+  const PAGE_REPLY_TIMEOUT_MS = 1500;
+
+  const pending = new Map(); // requestId -> resolver
+
+  // --------------------------------------------------------------------
+  // Bridge to youtube_inject.js
+  // --------------------------------------------------------------------
+
+  function postToPage(type, payload, requestId) {
+    // Exact origin instead of '*' so the message cannot leak to other frames.
+    window.postMessage(
+      { source: MSG_FROM_CONTENT, type, requestId, payload },
+      window.location.origin
+    );
+  }
+
+  /** Sends a request to the MAIN-world script and resolves with its reply. */
+  function askPage(type, payload) {
+    return new Promise((resolve) => {
+      const requestId = crypto.randomUUID();
+      const timer = setTimeout(() => {
+        pending.delete(requestId);
+        resolve({ ok: false, error: 'PAGE_SCRIPT_TIMEOUT' });
+      }, PAGE_REPLY_TIMEOUT_MS);
+
+      pending.set(requestId, (response) => {
+        clearTimeout(timer);
+        pending.delete(requestId);
+        resolve(response);
+      });
+      postToPage(type, payload, requestId);
+    });
+  }
+
+  async function loadSettings() {
+    try {
+      // Missing keys are filled in from DEFAULT_SETTINGS. The MAIN-world
+      // script validates and normalizes the values it receives.
+      return await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    } catch (_) {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  /** type is 'INIT' (handshake) or 'SETTINGS_UPDATED' (storage changed). */
+  async function pushSettings(type) {
+    postToPage(type, await loadSettings());
+  }
+
+  function onPageMessage(event) {
+    if (event.source !== window || event.origin !== window.location.origin) return;
+    const msg = event.data;
+    if (!msg || msg.source !== MSG_FROM_PAGE) return;
+
+    if (msg.type === 'READY') {
+      // The page script announced itself (covers the case where it loaded
+      // after our first INIT). Send the settings again.
+      pushSettings('INIT');
+    } else if (msg.type === 'RESPONSE') {
+      const resolve = pending.get(msg.requestId);
+      if (resolve) resolve(msg.payload);
+    }
+  }
+
+  // --------------------------------------------------------------------
+  // Entry point
+  // --------------------------------------------------------------------
+
+  window.addEventListener('message', onPageMessage);
+
+  chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (!msg || typeof msg.type !== 'string') return false;
+    switch (msg.type) {
+      case 'SET_SPEED':
+      case 'SET_QUALITY':
+      case 'GET_STATE':
+        // Validation happens in youtube_inject.js, next to the player API.
+        askPage(msg.type, { value: msg.value }).then(sendResponse);
+        return true; // async response
+      default:
+        return false;
+    }
+  });
+
+  // Push saved settings to the MAIN world now, and again on any change.
+  pushSettings('INIT');
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area !== 'sync') return;
+    if (Object.keys(DEFAULT_SETTINGS).some((key) => key in changes)) {
+      pushSettings('SETTINGS_UPDATED');
+    }
+  });
+})();
