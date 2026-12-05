@@ -28,7 +28,9 @@
 (() => {
   'use strict';
 
-  if (window !== window.top) return; // top frame only
+  const IS_TOP_FRAME = window === window.top;
+  const IS_EMBED = window.location.pathname.startsWith('/embed/');
+  if (!IS_TOP_FRAME && !IS_EMBED) return; // top frame or /embed/ iframes only
   if (window.__vscBridgeLoaded) return;
   window.__vscBridgeLoaded = true;
 
@@ -123,7 +125,17 @@
       case 'SET_QUALITY':
       case 'GET_STATE':
         // Validation happens in youtube_inject.js, next to the player API.
-        askPage(msg.type, { value: msg.value }).then(sendResponse);
+        askPage(msg.type, { value: msg.value }).then((res) => {
+          const hasActivePlayer =
+            res && res.ok && (msg.type !== 'GET_STATE' || res.playerFound !== false);
+          if (IS_TOP_FRAME || hasActivePlayer) {
+            sendResponse(res);
+          } else {
+            // Give frames that actually have a player a chance to reply first,
+            // while still beating top-frame passive content.js's 200 ms delay.
+            setTimeout(() => sendResponse(res), 100);
+          }
+        });
         return true; // async response
       default:
         return false;

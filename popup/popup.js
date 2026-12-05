@@ -3,12 +3,12 @@
  *
  * Responsibilities
  *   1. Detect the active tab and show the context badge:
- *        www.youtube.com          -> "YouTube Auto-Mode"
+ *        www.youtube.com / embed  -> "YouTube Auto-Mode" / "YouTube Embed"
  *        anything else            -> "Manual Tab Control"
  *      (music.youtube.com is deliberately "Manual Tab Control".)
  *   2. YouTube defaults: two toggles saved to chrome.storage.sync.
  *      youtube_bridge.js listens to chrome.storage.onChanged in every open
- *      www.youtube.com tab and forwards the new settings to
+ *      YouTube tab/embed and forwards the new settings to
  *      youtube_inject.js, so those tabs update immediately. The popup
  *      therefore does not need to message the tab for these toggles.
  *   3. On non-YouTube tabs, inject content.js on demand (opening the popup
@@ -29,7 +29,7 @@
   // Constants
   // --------------------------------------------------------------------
 
-  // Keep in sync with DEFAULT_SETTINGS in content.js.
+  // Keep in sync with DEFAULT_SETTINGS in youtube_bridge.js.
   const DEFAULT_SETTINGS = Object.freeze({
     autoYouTubeEnabled: true,
     smartMusicEnabled: true,
@@ -86,14 +86,22 @@
     tabId: null,
     hostname: '',
     scriptable: false, // http(s) page that content scripts can run on
-    isYouTube: false, // exactly www.youtube.com
+    isYouTube: false, // www.youtube.com or youtube-nocookie.com
+    isYouTubeEmbed: false, // embedded YouTube player on a non-YouTube host
     hasAllSites: false, // optional <all_urls> access has been granted
     topFrameOnly: false, // injection into sub-frames was not permitted
   };
 
   let settings = { ...DEFAULT_SETTINGS };
-  const live = { speed: null, quality: null }; // what the page reported last
+  const live = {
+    speed: null,
+    quality: null,
+    availableQualities: null,
+    isMusic: false,
+  }; // what the page reported last
   let statusTimer = null;
+
+  const hasYouTubeControls = () => ctx.isYouTube || ctx.isYouTubeEmbed;
 
   // --------------------------------------------------------------------
   // Formatting helpers
@@ -102,6 +110,8 @@
   const fmtSpeed = (n) => (Number.isInteger(n) ? `${n.toFixed(1)}x` : `${n}x`);
   const qualityLabel = (q) => QUALITY_LABELS[q] || q;
   const sameSpeed = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.001;
+  const audioNote = (speed) =>
+    typeof speed === 'number' && speed > 4 ? ' (audio mutes above 4.0x in Chrome)' : '';
 
   function describeDefaults() {
     const q = settings.defaultQuality;
@@ -167,12 +177,27 @@
   // --------------------------------------------------------------------
 
   function renderHeader() {
+    const musicActive = settings.autoYouTubeEnabled && settings.smartMusicEnabled && live.isMusic;
+
     if (ctx.isYouTube) {
       els.badge.textContent = 'YouTube Auto-Mode';
       els.badge.dataset.mode = 'youtube';
-      els.siteLine.textContent = settings.autoYouTubeEnabled
-        ? `Auto-defaults on: ${describeDefaults()}`
-        : 'Auto-defaults are off. Use the controls below.';
+      if (musicActive) {
+        els.siteLine.textContent =
+          live.speed === null || sameSpeed(live.speed, 1)
+            ? 'Music video detected — playing at 1.0x'
+            : 'Music video detected';
+      } else {
+        els.siteLine.textContent = settings.autoYouTubeEnabled
+          ? `Auto-defaults on: ${describeDefaults()}`
+          : 'Auto-defaults are off. Use the controls below.';
+      }
+    } else if (ctx.isYouTubeEmbed) {
+      els.badge.textContent = 'YouTube Embed';
+      els.badge.dataset.mode = 'youtube';
+      els.siteLine.textContent = musicActive
+        ? `${ctx.hostname} • Music (1.0x)`
+        : `${ctx.hostname} (embedded player)`;
     } else {
       els.badge.textContent = 'Manual Tab Control';
       els.badge.dataset.mode = 'manual';
@@ -193,19 +218,31 @@
   }
 
   function renderSpeed() {
+    const ytControls = hasYouTubeControls();
     for (const button of els.speedGrid.querySelectorAll('button[data-speed]')) {
       const rate = Number(button.dataset.speed);
       button.disabled = !ctx.scriptable;
       button.setAttribute('aria-pressed', String(sameSpeed(rate, live.speed)));
-      button.classList.toggle('is-default', ctx.isYouTube && sameSpeed(rate, settings.defaultSpeed));
+      button.classList.toggle('is-default', ytControls && sameSpeed(rate, settings.defaultSpeed));
       button.title = button.classList.contains('is-default') ? 'Your YouTube default speed' : '';
     }
-    els.saveDefaultRow.hidden = !ctx.isYouTube;
+    els.saveDefaultRow.hidden = !ytControls;
   }
 
   function renderQuality() {
-    els.quality.disabled = !(ctx.isYouTube && ctx.scriptable);
-    els.qualityNote.hidden = ctx.isYouTube;
+    const ytControls = hasYouTubeControls();
+    els.quality.disabled = !(ytControls && ctx.scriptable);
+    els.qualityNote.hidden = ytControls;
+
+    const knownAvailable =
+      ytControls && Array.isArray(live.availableQualities) && live.availableQualities.length > 0;
+    for (const option of els.quality.options) {
+      if (!option.value || option.value === 'auto') continue;
+      const base = qualityLabel(option.value);
+      const offered = !knownAvailable || live.availableQualities.includes(option.value);
+      option.textContent = offered ? base : `${base} (unavailable)`;
+    }
+
     // Show what the player reports; fall back to the placeholder if unknown.
     els.quality.value = Object.prototype.hasOwnProperty.call(QUALITY_LABELS, live.quality)
       ? live.quality
@@ -225,10 +262,11 @@
 
   async function onSpeedClick(rate) {
     const res = await sendToTab({ type: 'SET_SPEED', value: rate });
-    const wantsSave = ctx.isYouTube && els.saveDefault.checked;
+    const wantsSave = hasYouTubeControls() && els.saveDefault.checked;
 
     if (res.ok) {
       live.speed = typeof res.speed === 'number' ? res.speed : rate;
+      renderHeader();
       renderSpeed();
     }
 
@@ -240,10 +278,14 @@
 
     if (res.ok) {
       if (res.mode === 'passive' && res.videoCount === 0) {
-        setStatus(`No video found yet. ${fmtSpeed(rate)} will apply when one appears.`, 'info');
+        setStatus(
+          `No video found yet. ${fmtSpeed(rate)} will apply when one appears${audioNote(rate)}.`,
+          'info'
+        );
       } else {
         const text = `Speed set to ${fmtSpeed(live.speed)}`;
-        setStatus(saved ? `${text} and saved as default.` : `${text}.`, 'ok');
+        const suffix = saved ? ' and saved as default' : '';
+        setStatus(`${text}${suffix}${audioNote(live.speed)}.`, 'ok');
       }
     } else if (saved) {
       setStatus(`Saved ${fmtSpeed(rate)} as default. ${errorText(res)}`, 'info');
@@ -268,7 +310,7 @@
     }
 
     const res = await sendToTab({ type: 'SET_QUALITY', value });
-    const wantsSave = ctx.isYouTube && els.saveDefault.checked;
+    const wantsSave = hasYouTubeControls() && els.saveDefault.checked;
 
     if (res.ok) {
       live.quality = res.applied;
@@ -301,20 +343,26 @@
   }
 
   function bindEvents() {
-    els.autoToggle.addEventListener('change', () => {
+    els.autoToggle.addEventListener('change', async () => {
       const on = els.autoToggle.checked;
-      saveSettings(
+      const saved = await saveSettings(
         { autoYouTubeEnabled: on },
         on ? 'YouTube auto-defaults enabled.' : 'YouTube auto-defaults disabled.'
       );
+      if (saved && hasYouTubeControls()) {
+        setTimeout(() => refreshLiveState({ preserveStatus: true }), 150);
+      }
     });
 
-    els.smartToggle.addEventListener('change', () => {
+    els.smartToggle.addEventListener('change', async () => {
       const on = els.smartToggle.checked;
-      saveSettings(
+      const saved = await saveSettings(
         { smartMusicEnabled: on },
         on ? 'Music videos will play at 1.0x.' : 'Smart music slowdown disabled.'
       );
+      if (saved && hasYouTubeControls()) {
+        setTimeout(() => refreshLiveState({ preserveStatus: true }), 150);
+      }
     });
 
     els.speedGrid.addEventListener('click', (event) => {
@@ -380,7 +428,10 @@
     ctx.hostname = url ? url.hostname : '';
     ctx.scriptable = !!url && (url.protocol === 'http:' || url.protocol === 'https:');
     // Exact match: music.youtube.com and other hosts are manual-control tabs.
-    ctx.isYouTube = ctx.scriptable && url.hostname === 'www.youtube.com';
+    ctx.isYouTube =
+      ctx.scriptable &&
+      (url.hostname === 'www.youtube.com' || url.hostname === 'www.youtube-nocookie.com');
+    ctx.isYouTubeEmbed = false;
   }
 
   /**
@@ -415,36 +466,52 @@
   }
 
   /** Asks the page what it is currently doing so the UI starts in sync. */
-  async function refreshLiveState() {
+  async function refreshLiveState({ preserveStatus = false } = {}) {
     if (!ctx.scriptable) {
-      setStatus("Controls aren't available on this page.", 'info', true);
+      if (!preserveStatus) setStatus("Controls aren't available on this page.", 'info', true);
       return;
     }
 
     const res = await sendToTab({ type: 'GET_STATE' });
     if (!res.ok) {
-      showError(res, true);
+      if (!preserveStatus) showError(res, true);
       return;
     }
 
     if (res.mode === 'youtube') {
+      ctx.isYouTubeEmbed = !ctx.isYouTube;
+      els.embedRow.hidden = true;
       if (!res.playerFound) {
-        setStatus('Open a video to use live controls.', 'info', true);
+        live.availableQualities = null;
+        live.isMusic = false;
+        renderAll();
+        if (!preserveStatus) setStatus('Open a video to use live controls.', 'info', true);
         return;
       }
       live.speed = res.speed;
       live.quality = res.quality;
+      live.availableQualities = Array.isArray(res.availableQualities)
+        ? res.availableQualities
+        : null;
+      live.isMusic = res.isMusic === true;
     } else {
+      ctx.isYouTubeEmbed = false;
       live.speed = res.speed;
-      if (res.videoCount === 0) {
+      live.availableQualities = null;
+      live.isMusic = false;
+      if (!preserveStatus && res.videoCount === 0) {
         setStatus('No video detected on this page yet.', 'info', true);
       }
       // Embedded players live in other frames, which may need broader access.
       const looksEmbedded = res.videoCount === 0 && res.iframeCount > 0;
       els.embedRow.hidden = ctx.hasAllSites || !(ctx.topFrameOnly || looksEmbedded);
     }
-    renderSpeed();
-    renderQuality();
+
+    renderAll();
+
+    if (!preserveStatus && typeof live.speed === 'number' && live.speed > 4) {
+      setStatus(`Playing at ${fmtSpeed(live.speed)} (audio mutes above 4.0x in Chrome).`, 'info', true);
+    }
   }
 
   async function init() {

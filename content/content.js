@@ -88,10 +88,49 @@
 
   // Per-video rate-guard state: { until: <timestamp>, fixes: <count> }
   const guards = new WeakMap();
+  const watchedRoots = new WeakSet();
 
-  function collectVideos() {
-    // Note: videos inside shadow roots are not reachable from here.
-    return Array.from(document.querySelectorAll('video'));
+  function watchRoot(root) {
+    if (!passive.observer || !root || watchedRoots.has(root)) return;
+    const observeTarget = root === document ? document.documentElement : root;
+    if (!observeTarget) return;
+    watchedRoots.add(root);
+    passive.observer.observe(observeTarget, {
+      childList: true,
+      subtree: true,
+    });
+    // Media events do not bubble (and inside a ShadowRoot are non-composed),
+    // so listen in the capture phase on each root.
+    root.addEventListener('loadedmetadata', onMediaLoaded, true);
+    root.addEventListener('loadstart', onMediaRestart, true);
+    root.addEventListener('play', onMediaRestart, true);
+    root.addEventListener('ratechange', onRateChange, true);
+  }
+
+  function collectFromRoot(root, videos, watch) {
+    if (watch) watchRoot(root);
+    videos.push(...root.querySelectorAll('video'));
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        collectFromRoot(el.shadowRoot, videos, watch);
+      }
+    }
+  }
+
+  function collectVideos(watch = false) {
+    const videos = [];
+    collectFromRoot(document, videos, watch);
+    return videos;
+  }
+
+  function countIframes(root = document) {
+    let total = root.querySelectorAll('iframe').length;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) {
+        total += countIframes(el.shadowRoot);
+      }
+    }
+    return total;
   }
 
   function armGuard(video) {
@@ -110,19 +149,36 @@
     }
   }
 
+  function handleAddedElement(el) {
+    if (el.tagName === 'VIDEO') {
+      applySpeedToVideo(el, passive.targetSpeed);
+    }
+    if (el.shadowRoot) {
+      const shadowVideos = [];
+      collectFromRoot(el.shadowRoot, shadowVideos, true);
+      shadowVideos.forEach((v) => applySpeedToVideo(v, passive.targetSpeed));
+    }
+    if (el.firstElementChild) {
+      el.querySelectorAll('video').forEach((v) =>
+        applySpeedToVideo(v, passive.targetSpeed)
+      );
+      for (const child of el.querySelectorAll('*')) {
+        if (child.shadowRoot) {
+          const nested = [];
+          collectFromRoot(child.shadowRoot, nested, true);
+          nested.forEach((v) => applySpeedToVideo(v, passive.targetSpeed));
+        }
+      }
+    }
+  }
+
   /** Only inspects nodes that were actually added, never rescans the page. */
   function onNodesAdded(mutations) {
     if (passive.targetSpeed === null) return;
     for (const mutation of mutations) {
       for (const node of mutation.addedNodes) {
         if (node.nodeType !== Node.ELEMENT_NODE) continue;
-        if (node.tagName === 'VIDEO') {
-          applySpeedToVideo(node, passive.targetSpeed);
-        } else if (node.firstElementChild) {
-          node.querySelectorAll('video').forEach((v) =>
-            applySpeedToVideo(v, passive.targetSpeed)
-          );
-        }
+        handleAddedElement(node);
       }
     }
   }
@@ -160,27 +216,14 @@
     }
   }
 
-  /** Starts watching for new videos, once, and only after a popup trigger. */
-  function startPassiveWatching() {
-    if (passive.observer) return;
-    passive.observer = new MutationObserver(onNodesAdded);
-    passive.observer.observe(document.documentElement, {
-      childList: true,
-      subtree: true,
-    });
-    // Media events do not bubble, so listen in the capture phase.
-    document.addEventListener('loadedmetadata', onMediaLoaded, true);
-    document.addEventListener('loadstart', onMediaRestart, true);
-    document.addEventListener('play', onMediaRestart, true);
-    document.addEventListener('ratechange', onRateChange, true);
-  }
-
   /** Applies the speed to current videos and arms the observer. */
   function applyPassiveSpeed(rate) {
     passive.targetSpeed = rate;
-    const videos = collectVideos();
+    if (!passive.observer) {
+      passive.observer = new MutationObserver(onNodesAdded);
+    }
+    const videos = collectVideos(true);
     videos.forEach((v) => applySpeedToVideo(v, rate));
-    startPassiveWatching();
     return videos.length;
   }
 
@@ -200,14 +243,14 @@
       }
 
       case 'GET_STATE': {
-        const videos = collectVideos();
+        const videos = collectVideos(passive.targetSpeed !== null);
         return reply(
           sendResponse,
           {
             ok: true,
             mode: 'passive',
             videoCount: videos.length,
-            iframeCount: document.querySelectorAll('iframe').length,
+            iframeCount: countIframes(),
             speed: videos.length ? videos[0].playbackRate : null,
             active: passive.targetSpeed !== null,
           },

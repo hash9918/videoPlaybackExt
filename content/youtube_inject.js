@@ -1,9 +1,10 @@
 /**
- * youtube_inject.js: MAIN world, https://www.youtube.com/* (top frame only).
+ * youtube_inject.js: MAIN world, https://www.youtube.com/* (top frame) and
+ * embedded YouTube players (/embed/* on youtube.com / youtube-nocookie.com).
  *
  * Runs inside the page's own JavaScript context so it can call YouTube's
  * internal player API on #movie_player. It has no access to chrome.* APIs,
- * so settings arrive from content.js through window.postMessage.
+ * so settings arrive from youtube_bridge.js through window.postMessage.
  *
  * Responsibilities
  *   - Auto-apply the saved speed and quality to each video (on first load
@@ -17,12 +18,12 @@
  *     the current video. The next video gets the defaults again.
  *
  * Messages (window.postMessage; envelope { source, type, requestId, payload })
- *   from content.js (source 'VSC_CONTENT'):
+ *   from youtube_bridge.js (source 'VSC_CONTENT'):
  *     INIT / SETTINGS_UPDATED  payload = settings object
  *     SET_SPEED                payload = { value }
  *     SET_QUALITY              payload = { value }
  *     GET_STATE                payload = {}
- *   to content.js (source 'VSC_PAGE'):
+ *   to youtube_bridge.js (source 'VSC_PAGE'):
  *     READY                    sent once when this script has loaded
  *     RESPONSE                 reply to a request, echoes requestId
  *
@@ -82,9 +83,11 @@
   // --------------------------------------------------------------------
 
   const state = {
-    settings: null, // null until INIT arrives from content.js
+    settings: null, // null until INIT arrives from youtube_bridge.js
     videoId: null,
     targetSpeed: null, // active speed enforced on the current video
+    requestedQuality: null, // last quality pushed to player for this video
+    qualityApplyCount: 0, // caps redundant setPlaybackQualityRange calls
     speedDone: false, // true once applied, or once the user overrode it
     qualityDone: false,
     manualSpeed: false, // user picked a speed for this video via the popup
@@ -375,11 +378,22 @@
     const chosen = pickQuality(target, available);
     if (!chosen) return true; // nothing at or below the target is offered
 
-    setQuality(player, chosen);
+    if (safe(() => player.getPlaybackQuality(), null) === chosen) {
+      return true;
+    }
 
-    // YouTube sometimes needs a moment (or ignores the first call), so only
-    // count it as done once the player reports the chosen quality. If it
-    // never does, retries stop after RETRY_DELAYS_MS runs out.
+    // Avoid calling setPlaybackQualityRange repeatedly during timer retries
+    // while YouTube is still buffering the requested stream; re-nudge at most
+    // once on a new event-triggered run if YouTube dropped the first request.
+    if (
+      state.requestedQuality !== chosen ||
+      (state.attempts === 0 && state.qualityApplyCount < 2)
+    ) {
+      state.requestedQuality = chosen;
+      state.qualityApplyCount += 1;
+      setQuality(player, chosen);
+    }
+
     return safe(() => player.getPlaybackQuality(), null) === chosen;
   }
 
@@ -457,6 +471,8 @@
       // New video: forget manual overrides and start fresh.
       state.videoId = id;
       state.targetSpeed = null;
+      state.requestedQuality = null;
+      state.qualityApplyCount = 0;
       state.speedDone = false;
       state.qualityDone = false;
       state.manualSpeed = false;
@@ -468,6 +484,17 @@
       // confirmed): a player event arrived, so try again.
       runApply();
     }
+  }
+
+  function revertOverriddenSpeed() {
+    const wasOverridden = state.targetSpeed !== null;
+    state.targetSpeed = null;
+    if (!wasOverridden) return;
+    const player = getPlayer();
+    if (!player || isAdShowing(player)) return;
+    safe(() => player.setPlaybackRate(1));
+    const video = player.querySelector('video');
+    if (video) writeVideoRate(video, 1);
   }
 
   function receiveSettings(raw, isUpdate) {
@@ -489,14 +516,20 @@
       state.manualQuality = false;
       state.speedDone = false;
       state.qualityDone = false;
+      state.requestedQuality = null;
+      state.qualityApplyCount = 0;
       if (!state.settings.autoYouTubeEnabled) {
-        state.targetSpeed = null;
+        revertOverriddenSpeed();
       }
     } else {
       // Only default values changed (for example "save as default" in the
       // popup): keep this video's manual overrides, update the rest.
       if (changed('defaultSpeed') && !state.manualSpeed) state.speedDone = false;
-      if (changed('defaultQuality') && !state.manualQuality) state.qualityDone = false;
+      if (changed('defaultQuality') && !state.manualQuality) {
+        state.qualityDone = false;
+        state.requestedQuality = null;
+        state.qualityApplyCount = 0;
+      }
     }
     state.runs = 0; // a settings change always gets a fresh run
     runApply();
@@ -540,6 +573,7 @@
 
     state.qualityDone = true; // the manual choice wins for this video
     state.manualQuality = true;
+    state.requestedQuality = chosen;
     setQuality(player, chosen);
     return {
       ok: true,

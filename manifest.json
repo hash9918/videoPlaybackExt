@@ -6,7 +6,10 @@
   "minimum_chrome_version": "111",
 
   "permissions": ["storage", "activeTab", "scripting"],
-  "host_permissions": ["*://www.youtube.com/*"],
+  "host_permissions": [
+    "*://www.youtube.com/*",
+    "*://www.youtube-nocookie.com/*"
+  ],
   "optional_host_permissions": ["<all_urls>"],
 
   "action": {
@@ -28,14 +31,37 @@
   "content_scripts": [
     {
       "matches": ["*://www.youtube.com/*"],
+      "exclude_matches": ["*://www.youtube.com/embed/*"],
       "js": ["content/youtube_bridge.js"],
-      "run_at": "document_idle"
+      "run_at": "document_idle",
+      "all_frames": false
     },
     {
       "matches": ["*://www.youtube.com/*"],
+      "exclude_matches": ["*://www.youtube.com/embed/*"],
       "js": ["content/youtube_inject.js"],
       "run_at": "document_start",
-      "world": "MAIN"
+      "world": "MAIN",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://www.youtube.com/embed/*",
+        "*://www.youtube-nocookie.com/embed/*"
+      ],
+      "js": ["content/youtube_bridge.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    },
+    {
+      "matches": [
+        "*://www.youtube.com/embed/*",
+        "*://www.youtube-nocookie.com/embed/*"
+      ],
+      "js": ["content/youtube_inject.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
     }
   ]
 }
