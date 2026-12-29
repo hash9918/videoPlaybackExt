@@ -107,14 +107,29 @@
     root.addEventListener('ratechange', onRateChange, true);
   }
 
+  function forEachShadowRoot(root, callback) {
+    const start = root === document ? document.documentElement : root;
+    if (!start) return;
+    const walker = document.createTreeWalker(start, NodeFilter.SHOW_ELEMENT);
+    let node = start;
+    while (node) {
+      if (node.shadowRoot) callback(node.shadowRoot);
+      node = walker.nextNode();
+    }
+  }
+
   function collectFromRoot(root, videos, watch) {
     if (watch) watchRoot(root);
-    videos.push(...root.querySelectorAll('video'));
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) {
-        collectFromRoot(el.shadowRoot, videos, watch);
-      }
+    const found =
+      typeof root.getElementsByTagName === 'function'
+        ? root.getElementsByTagName('video')
+        : root.querySelectorAll('video');
+    for (let i = 0; i < found.length; i += 1) {
+      videos.push(found[i]);
     }
+    forEachShadowRoot(root, (shadowRoot) => {
+      collectFromRoot(shadowRoot, videos, watch);
+    });
   }
 
   function collectVideos(watch = false) {
@@ -124,12 +139,13 @@
   }
 
   function countIframes(root = document) {
-    let total = root.querySelectorAll('iframe').length;
-    for (const el of root.querySelectorAll('*')) {
-      if (el.shadowRoot) {
-        total += countIframes(el.shadowRoot);
-      }
-    }
+    let total =
+      typeof root.getElementsByTagName === 'function'
+        ? root.getElementsByTagName('iframe').length
+        : root.querySelectorAll('iframe').length;
+    forEachShadowRoot(root, (shadowRoot) => {
+      total += countIframes(shadowRoot);
+    });
     return total;
   }
 
@@ -149,7 +165,10 @@
     }
   }
 
+  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'LINK', 'META', 'SVG', 'PATH']);
+
   function handleAddedElement(el) {
+    if (SKIP_TAGS.has(el.tagName)) return;
     if (el.tagName === 'VIDEO') {
       applySpeedToVideo(el, passive.targetSpeed);
     }
@@ -159,16 +178,16 @@
       shadowVideos.forEach((v) => applySpeedToVideo(v, passive.targetSpeed));
     }
     if (el.firstElementChild) {
-      el.querySelectorAll('video').forEach((v) =>
-        applySpeedToVideo(v, passive.targetSpeed)
-      );
-      for (const child of el.querySelectorAll('*')) {
-        if (child.shadowRoot) {
-          const nested = [];
-          collectFromRoot(child.shadowRoot, nested, true);
-          nested.forEach((v) => applySpeedToVideo(v, passive.targetSpeed));
-        }
+      const videos = el.getElementsByTagName('video');
+      for (let i = 0; i < videos.length; i += 1) {
+        applySpeedToVideo(videos[i], passive.targetSpeed);
       }
+      forEachShadowRoot(el, (shadowRoot) => {
+        if (shadowRoot === el.shadowRoot) return;
+        const nested = [];
+        collectFromRoot(shadowRoot, nested, true);
+        nested.forEach((v) => applySpeedToVideo(v, passive.targetSpeed));
+      });
     }
   }
 

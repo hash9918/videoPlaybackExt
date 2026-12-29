@@ -95,9 +95,13 @@
     attempts: 0, // retry index within the current run
     runs: 0, // event-triggered runs for the current video
     timer: null,
-    observedPlayer: null,
-    adObserver: null,
+    navTimer: null,
+    pendingVisibleApply: false, // deferred while tab is hidden in background
+    player: null, // cached #movie_player reference
+    playerVideo: null, // cached <video> inside #movie_player
   };
+
+  const IS_EMBED = window !== window.top;
 
   const nativePlaybackRateDesc = Object.getOwnPropertyDescriptor(
     HTMLMediaElement.prototype,
@@ -136,7 +140,24 @@
   }
 
   function getPlayer() {
-    return document.getElementById('movie_player');
+    if (state.player && state.player.isConnected) return state.player;
+    const player = document.getElementById('movie_player');
+    state.player = player || null;
+    if (!player) state.playerVideo = null;
+    return state.player;
+  }
+
+  function getPlayerVideo(player) {
+    if (
+      state.playerVideo &&
+      state.playerVideo.isConnected &&
+      player.contains(state.playerVideo)
+    ) {
+      return state.playerVideo;
+    }
+    const video = player.querySelector('video');
+    state.playerVideo = video || null;
+    return state.playerVideo;
   }
 
   function getVideoId(player) {
@@ -180,7 +201,10 @@
   function shouldEnforceSpeedForVideo(video) {
     if (state.targetSpeed === null) return false;
     const player = getPlayer();
-    if (!player || !player.contains(video) || isAdShowing(player)) return false;
+    if (!player || isAdShowing(player)) return false;
+    if (video === state.playerVideo) return true;
+    if (!player.contains(video)) return false;
+    state.playerVideo = video;
     return true;
   }
 
@@ -203,11 +227,10 @@
       Object.defineProperty(HTMLMediaElement.prototype, 'playbackRate', {
         configurable: true,
         enumerable: nativePlaybackRateDesc.enumerable,
-        get() {
-          return nativePlaybackRateDesc.get.call(this);
-        },
+        // Pass native C++ getter directly so reads have zero JS wrapper overhead.
+        get: nativePlaybackRateDesc.get,
         set(value) {
-          if (!isApplyingInternalRate && shouldEnforceSpeedForVideo(this)) {
+          if (!isApplyingInternalRate && state.targetSpeed !== null && shouldEnforceSpeedForVideo(this)) {
             const current = nativePlaybackRateDesc.get.call(this);
             if (typeof current !== 'number' || Math.abs(current - state.targetSpeed) >= 0.001) {
               nativePlaybackRateDesc.set.call(this, state.targetSpeed);
@@ -260,14 +283,14 @@
     if (isNativeRate(player, rate)) {
       safe(() => player.setPlaybackRate(rate));
     }
-    const video = player.querySelector('video');
+    const video = getPlayerVideo(player);
     if (!video) return false;
     writeVideoRate(video, rate);
     return true;
   }
 
   function getCurrentSpeed(player) {
-    const video = player.querySelector('video');
+    const video = getPlayerVideo(player);
     if (video && !isAdShowing(player)) {
       const videoRate = readVideoRate(video);
       if (typeof videoRate === 'number' && Number.isFinite(videoRate)) {
@@ -335,7 +358,6 @@
     }
 
     state.targetSpeed = rate;
-    ensureAdObserver(player);
     return setRate(player, rate);
   }
 
@@ -384,7 +406,7 @@
 
     // Avoid calling setPlaybackQualityRange repeatedly during timer retries
     // while YouTube is still buffering the requested stream; re-nudge at most
-    // once on a new event-triggered run if YouTube dropped the first request.
+    // once on a new event-triggered run, then stop waking up JS.
     if (
       state.requestedQuality !== chosen ||
       (state.attempts === 0 && state.qualityApplyCount < 2)
@@ -394,12 +416,25 @@
       setQuality(player, chosen);
     }
 
-    return safe(() => player.getPlaybackQuality(), null) === chosen;
+    if (safe(() => player.getPlaybackQuality(), null) === chosen) {
+      return true;
+    }
+    return state.qualityApplyCount >= 2 && state.attempts >= 1;
   }
 
   // --------------------------------------------------------------------
   // Auto-apply loop
   // --------------------------------------------------------------------
+
+  function isVideoPage() {
+    const path = window.location.pathname;
+    return (
+      path === '/watch' ||
+      path.startsWith('/live') ||
+      path.startsWith('/shorts') ||
+      path.startsWith('/embed/')
+    );
+  }
 
   /** Returns true when there is nothing left to do for this video. */
   function tryApply() {
@@ -424,6 +459,14 @@
   /** One apply attempt, then a few retries with growing delays if needed. */
   function attempt() {
     state.timer = null;
+    if (document.hidden) {
+      const player = getPlayer();
+      const video = player && getPlayerVideo(player);
+      if (!video || video.paused) {
+        state.pendingVisibleApply = true;
+        return;
+      }
+    }
     if (tryApply()) return;
     if (state.attempts >= RETRY_DELAYS_MS.length) return; // wait for the next event
     state.timer = setTimeout(attempt, RETRY_DELAYS_MS[state.attempts]);
@@ -439,33 +482,27 @@
     attempt();
   }
 
-  function ensureAdObserver(player) {
-    if (state.observedPlayer === player) return;
-    if (state.adObserver) state.adObserver.disconnect();
-    state.observedPlayer = player;
-    let wasAd = isAdShowing(player);
-    state.adObserver = new MutationObserver(() => {
-      const nowAd = isAdShowing(player);
-      if (wasAd && !nowAd) {
-        const video = player.querySelector('video');
-        if (video) enforceVideoSpeed(video);
-        onVideoContext();
-      }
-      wasAd = nowAd;
-    });
-    state.adObserver.observe(player, { attributes: true, attributeFilter: ['class'] });
-  }
-
   /**
    * Called on every signal that the video may have changed (navigation
    * events, media events, settings arriving). Cheap when nothing changed.
    */
-  function onVideoContext() {
+  function onVideoContext({ fromPlayback = false } = {}) {
+    // Embedded players stay idle until playback starts so unplayed embeds
+    // on third-party pages consume zero CPU, timers, or prebuffer bandwidth.
+    if (IS_EMBED && !fromPlayback && state.videoId === null) return;
+
+    // Defer work in hidden background tabs until visible (unless audio/video
+    // is actively playing, e.g. background playlist auto-advance).
+    if (document.hidden && !fromPlayback) {
+      state.pendingVisibleApply = true;
+      return;
+    }
+
     const player = getPlayer();
     const id = player && getVideoId(player);
     if (!id) return; // player not ready; a later event will call us again
 
-    ensureAdObserver(player);
+    state.pendingVisibleApply = false;
 
     if (id !== state.videoId) {
       // New video: forget manual overrides and start fresh.
@@ -493,7 +530,7 @@
     const player = getPlayer();
     if (!player || isAdShowing(player)) return;
     safe(() => player.setPlaybackRate(1));
-    const video = player.querySelector('video');
+    const video = getPlayerVideo(player);
     if (video) writeVideoRate(video, 1);
   }
 
@@ -544,14 +581,15 @@
     if (rate === null) return { ok: false, error: 'INVALID_SPEED' };
 
     const player = getPlayer();
-    if (!player || !getVideoId(player)) return { ok: false, error: 'PLAYER_NOT_FOUND' };
+    const id = player && getVideoId(player);
+    if (!player || !id) return { ok: false, error: 'PLAYER_NOT_FOUND' };
 
+    state.videoId = id;
     state.speedDone = true; // the manual choice wins for this video
     state.manualSpeed = true;
     state.targetSpeed = rate;
-    ensureAdObserver(player);
     setRate(player, rate);
-    const video = player.querySelector('video');
+    const video = getPlayerVideo(player);
     const appliedSpeed = (video && readVideoRate(video)) ?? getCurrentSpeed(player) ?? rate;
     return { ok: true, mode: 'youtube', speed: appliedSpeed };
   }
@@ -563,7 +601,8 @@
     }
 
     const player = getPlayer();
-    if (!player || !getVideoId(player)) return { ok: false, error: 'PLAYER_NOT_FOUND' };
+    const id = player && getVideoId(player);
+    if (!player || !id) return { ok: false, error: 'PLAYER_NOT_FOUND' };
 
     const available = safe(() => player.getAvailableQualityLevels(), []);
     if (!available.length) return { ok: false, error: 'QUALITY_LIST_UNAVAILABLE' };
@@ -571,6 +610,7 @@
     const chosen = pickQuality(requested, available);
     if (!chosen) return { ok: false, error: 'NO_SUITABLE_QUALITY' };
 
+    state.videoId = id;
     state.qualityDone = true; // the manual choice wins for this video
     state.manualQuality = true;
     state.requestedQuality = chosen;
@@ -649,13 +689,30 @@
   window.addEventListener(
     'yt-navigate-finish',
     () => {
+      clearTimeout(state.navTimer);
+      state.navTimer = null;
       onVideoContext();
-      // Player data can lag a moment behind the event; check again shortly.
-      setTimeout(onVideoContext, 400);
+      // Only schedule the fallback check on video routes when player data lagged.
+      if (isVideoPage() && !document.hidden) {
+        const player = getPlayer();
+        const id = player && getVideoId(player);
+        if (!id || id !== state.videoId) {
+          state.navTimer = setTimeout(() => {
+            state.navTimer = null;
+            onVideoContext();
+          }, 400);
+        }
+      }
     },
     true
   );
-  window.addEventListener('yt-page-data-updated', onVideoContext, true);
+  window.addEventListener('yt-page-data-updated', () => onVideoContext(), true);
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && state.pendingVisibleApply) {
+      onVideoContext();
+    }
+  });
 
   installPlaybackRateGuard();
 
@@ -664,7 +721,10 @@
     'click',
     (event) => {
       if (!event.isTrusted || state.targetSpeed === null) return;
-      const item = event.target && event.target.closest && event.target.closest('.ytp-menuitem');
+      if (!state.player || !(event.target instanceof Node) || !state.player.contains(event.target)) {
+        return;
+      }
+      const item = event.target.closest && event.target.closest('.ytp-menuitem');
       if (!item || !item.closest('.ytp-settings-menu')) return;
       const labelEl = item.querySelector('.ytp-menuitem-label');
       const label = (labelEl ? labelEl.textContent : '').trim();
@@ -704,7 +764,7 @@
   const onMediaContextEvent = (event) => {
     if (!event.target || event.target.tagName !== 'VIDEO') return;
     enforceVideoSpeed(event.target);
-    onVideoContext();
+    onVideoContext({ fromPlayback: event.type === 'playing' });
   };
   document.addEventListener('loadedmetadata', onMediaContextEvent, true);
   document.addEventListener('canplay', onMediaContextEvent, true);
@@ -713,6 +773,9 @@
   const onMediaSpeedEvent = (event) => {
     if (!event.target || event.target.tagName !== 'VIDEO') return;
     enforceVideoSpeed(event.target, event.type === 'ratechange');
+    if (IS_EMBED && event.type === 'play') {
+      onVideoContext({ fromPlayback: true });
+    }
   };
   document.addEventListener('loadeddata', onMediaSpeedEvent, true);
   document.addEventListener('play', onMediaSpeedEvent, true);
