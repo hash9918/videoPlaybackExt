@@ -46,6 +46,15 @@
     medium: '360p',
     auto: 'Auto',
   });
+  const VALID_QUALITIES = new Set([
+    ...Object.keys(QUALITY_LABELS),
+    'highres',
+    'hd2880',
+    'small',
+    'tiny',
+  ]);
+  const MIN_SPEED = 0.0625;
+  const MAX_SPEED = 16;
 
   const ERROR_MESSAGES = Object.freeze({
     NO_RECEIVER: "Can't reach this page. Reload the tab and try again.",
@@ -93,6 +102,7 @@
   };
 
   let settings = { ...DEFAULT_SETTINGS };
+  let liveRefreshRevision = 0;
   const live = {
     speed: null,
     quality: null,
@@ -112,6 +122,24 @@
   const sameSpeed = (a, b) => typeof a === 'number' && typeof b === 'number' && Math.abs(a - b) < 0.001;
   const audioNote = (speed) =>
     typeof speed === 'number' && speed > 4 ? ' (audio mutes above 4.0x in Chrome)' : '';
+
+  function normalizeSettings(raw) {
+    const source = raw && typeof raw === 'object' ? raw : {};
+    const speed = Number(source.defaultSpeed);
+    const quality = source.defaultQuality;
+    return {
+      autoYouTubeEnabled: source.autoYouTubeEnabled !== false,
+      smartMusicEnabled: source.smartMusicEnabled !== false,
+      defaultSpeed:
+        Number.isFinite(speed) && speed >= MIN_SPEED && speed <= MAX_SPEED
+          ? speed
+          : DEFAULT_SETTINGS.defaultSpeed,
+      defaultQuality:
+        typeof quality === 'string' && VALID_QUALITIES.has(quality)
+          ? quality
+          : DEFAULT_SETTINGS.defaultQuality,
+    };
+  }
 
   function describeDefaults() {
     const q = settings.defaultQuality;
@@ -261,6 +289,7 @@
   // --------------------------------------------------------------------
 
   async function onSpeedClick(rate) {
+    liveRefreshRevision += 1;
     const res = await sendToTab({ type: 'SET_SPEED', value: rate });
     const wantsSave = hasYouTubeControls() && els.saveDefault.checked;
 
@@ -297,6 +326,7 @@
   async function onQualityChange() {
     const value = els.quality.value;
     if (!value) return;
+    liveRefreshRevision += 1;
 
     if (value === 'auto') {
       // This extension does not force "Auto" on the current video. Instead
@@ -402,7 +432,7 @@
       let touched = false;
       for (const key of Object.keys(DEFAULT_SETTINGS)) {
         if (key in changes) {
-          settings[key] = changes[key].newValue ?? DEFAULT_SETTINGS[key];
+          settings = normalizeSettings({ ...settings, [key]: changes[key].newValue });
           touched = true;
         }
       }
@@ -467,12 +497,15 @@
 
   /** Asks the page what it is currently doing so the UI starts in sync. */
   async function refreshLiveState({ preserveStatus = false } = {}) {
+    const revision = ++liveRefreshRevision;
     if (!ctx.scriptable) {
       if (!preserveStatus) setStatus("Controls aren't available on this page.", 'info', true);
       return;
     }
 
     const res = await sendToTab({ type: 'GET_STATE' });
+    // Ignore replies from older overlapping refreshes.
+    if (revision !== liveRefreshRevision) return;
     if (!res.ok) {
       if (!preserveStatus) showError(res, true);
       return;
@@ -521,8 +554,7 @@
         chrome.storage.local.get({ saveAsDefault: false }),
         detectTab(),
       ]);
-      settings = { ...DEFAULT_SETTINGS, ...syncValues };
-      settings.defaultSpeed = Number(settings.defaultSpeed) || DEFAULT_SETTINGS.defaultSpeed;
+      settings = normalizeSettings(syncValues);
       els.saveDefault.checked = !!localValues.saveAsDefault;
     } catch (_) {
       setStatus('Could not load saved settings. Showing defaults.', 'error');
