@@ -200,7 +200,7 @@ body {
   color: var(--accent-contrast);
 }
 
-/* Small dot marks the saved YouTube default speed */
+/* Small dot marks the speed selected for this Chrome session */
 .speed-grid button.is-default::after {
   content: "";
   position: absolute;

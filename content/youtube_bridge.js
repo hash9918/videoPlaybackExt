@@ -7,7 +7,7 @@
  *
  * It exists because the MAIN-world script (youtube_inject.js) can call
  * YouTube's player API but cannot use chrome.* APIs. The bridge:
- *   - reads settings from chrome.storage.sync and hands them to
+ *   - reads synced toggles and session-only speed/quality from extension storage and hands them to
  *     youtube_inject.js through window.postMessage (INIT), and again
  *     whenever they change (SETTINGS_UPDATED), so open YouTube tabs react
  *     immediately when a toggle is flipped in the popup;
@@ -22,8 +22,8 @@
  *   { type: 'SET_QUALITY', value: 'hd1080' | 'hd720' | ... }
  *   { type: 'GET_STATE' }
  *
- * Storage keys (chrome.storage.sync): autoYouTubeEnabled, smartMusicEnabled,
- * defaultSpeed, defaultQuality.
+ * Storage keys: autoYouTubeEnabled and smartMusicEnabled are synced;
+ * defaultSpeed and defaultQuality live only for the current Chrome session.
  */
 (() => {
   'use strict';
@@ -51,6 +51,7 @@
   const PAGE_REPLY_TIMEOUT_MS = 1500;
 
   const pending = new Map(); // requestId -> resolver
+  let settingsPushRevision = 0;
 
   // --------------------------------------------------------------------
   // Bridge to youtube_inject.js
@@ -83,18 +84,30 @@
   }
 
   async function loadSettings() {
+    // Wake the service worker and wait until session storage is available to
+    // content scripts before reading the session preferences.
     try {
-      // Missing keys are filled in from DEFAULT_SETTINGS. The MAIN-world
-      // script validates and normalizes the values it receives.
-      return await chrome.storage.sync.get(DEFAULT_SETTINGS);
+      await chrome.runtime.sendMessage({ type: 'VSC_SESSION_READY' });
     } catch (_) {
-      return { ...DEFAULT_SETTINGS };
+      // Defaults below still make the player usable if the worker is starting.
     }
+    const [synced, session] = await Promise.all([
+      chrome.storage.sync
+        .get({ autoYouTubeEnabled: true, smartMusicEnabled: true })
+        .catch(() => ({})),
+      chrome.storage.session
+        .get({ defaultSpeed: 1.5, defaultQuality: 'hd1080' })
+        .catch(() => ({})),
+    ]);
+    // The MAIN-world script validates values before using them.
+    return { ...DEFAULT_SETTINGS, ...synced, ...session };
   }
 
   /** type is 'INIT' (handshake) or 'SETTINGS_UPDATED' (storage changed). */
   async function pushSettings(type) {
-    postToPage(type, await loadSettings());
+    const revision = ++settingsPushRevision;
+    const settings = await loadSettings();
+    if (revision === settingsPushRevision) postToPage(type, settings);
   }
 
   function onPageMessage(event) {
@@ -145,8 +158,13 @@
   // Push saved settings to the MAIN world now, and again on any change.
   pushSettings('INIT');
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'sync') return;
-    if (Object.keys(DEFAULT_SETTINGS).some((key) => key in changes)) {
+    const relevantKeys =
+      area === 'sync'
+        ? ['autoYouTubeEnabled', 'smartMusicEnabled']
+        : area === 'session'
+          ? ['defaultSpeed', 'defaultQuality']
+          : [];
+    if (relevantKeys.some((key) => key in changes)) {
       pushSettings('SETTINGS_UPDATED');
     }
   });

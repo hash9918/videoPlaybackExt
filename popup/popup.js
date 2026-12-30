@@ -6,9 +6,9 @@
  *        www.youtube.com / embed  -> "YouTube Auto-Mode" / "YouTube Embed"
  *        anything else            -> "Manual Tab Control"
  *      (music.youtube.com is deliberately "Manual Tab Control".)
- *   2. YouTube defaults: two toggles saved to chrome.storage.sync.
- *      youtube_bridge.js listens to chrome.storage.onChanged in every open
- *      YouTube tab/embed and forwards the new settings to
+ *   2. YouTube automation toggles sync across browsers; selected speed and
+ *      quality live in chrome.storage.session and reset after Chrome closes.
+ *      youtube_bridge.js listens for changes and forwards the settings to
  *      youtube_inject.js, so those tabs update immediately. The popup
  *      therefore does not need to message the tab for these toggles.
  *   3. On non-YouTube tabs, inject content.js on demand (opening the popup
@@ -82,8 +82,6 @@
     smartRow: $('smart-row'),
     smartToggle: $('smart-toggle'),
     speedGrid: $('speed-grid'),
-    saveDefaultRow: $('save-default-row'),
-    saveDefault: $('save-default'),
     quality: $('quality-select'),
     qualityNote: $('quality-note'),
     status: $('status'),
@@ -189,8 +187,16 @@
 
   async function saveSettings(patch, okMessage) {
     try {
-      await chrome.storage.sync.set(patch);
-      Object.assign(settings, patch);
+      const sessionKeys = ['defaultSpeed', 'defaultQuality'];
+      const sessionPatch = Object.fromEntries(
+        Object.entries(patch).filter(([key]) => sessionKeys.includes(key))
+      );
+      const syncPatch = Object.fromEntries(
+        Object.entries(patch).filter(([key]) => !sessionKeys.includes(key))
+      );
+      if (Object.keys(syncPatch).length) await chrome.storage.sync.set(syncPatch);
+      if (Object.keys(sessionPatch).length) await chrome.storage.session.set(sessionPatch);
+      settings = normalizeSettings({ ...settings, ...patch });
       renderAll();
       if (okMessage) setStatus(okMessage, 'ok');
       return true;
@@ -217,8 +223,8 @@
             : 'Music video detected';
       } else {
         els.siteLine.textContent = settings.autoYouTubeEnabled
-          ? `Auto-defaults on: ${describeDefaults()}`
-          : 'Auto-defaults are off. Use the controls below.';
+          ? `Session settings on: ${describeDefaults()}`
+          : 'Auto settings are off. Use the controls below.';
       }
     } else if (ctx.isYouTubeEmbed) {
       els.badge.textContent = 'YouTube Embed';
@@ -238,7 +244,7 @@
   function renderSettings() {
     els.autoToggle.checked = settings.autoYouTubeEnabled;
     els.smartToggle.checked = settings.smartMusicEnabled;
-    els.autoDesc.textContent = `Apply ${describeDefaults()} on youtube.com`;
+    els.autoDesc.textContent = `Apply ${describeDefaults()} until Chrome closes`;
 
     // Smart music only matters while auto-defaults are on.
     els.smartToggle.disabled = !settings.autoYouTubeEnabled;
@@ -252,9 +258,8 @@
       button.disabled = !ctx.scriptable;
       button.setAttribute('aria-pressed', String(sameSpeed(rate, live.speed)));
       button.classList.toggle('is-default', ytControls && sameSpeed(rate, settings.defaultSpeed));
-      button.title = button.classList.contains('is-default') ? 'Your YouTube default speed' : '';
+      button.title = button.classList.contains('is-default') ? 'Speed for this Chrome session' : '';
     }
-    els.saveDefaultRow.hidden = !ytControls;
   }
 
   function renderQuality() {
@@ -271,9 +276,11 @@
       option.textContent = offered ? base : `${base} (unavailable)`;
     }
 
-    // Show what the player reports; fall back to the placeholder if unknown.
-    els.quality.value = Object.prototype.hasOwnProperty.call(QUALITY_LABELS, live.quality)
-      ? live.quality
+    // Prefer the player-reported quality, or show the session choice before a
+    // player has reported one.
+    const displayedQuality = live.quality || settings.defaultQuality;
+    els.quality.value = Object.prototype.hasOwnProperty.call(QUALITY_LABELS, displayedQuality)
+      ? displayedQuality
       : '';
   }
 
@@ -290,19 +297,14 @@
 
   async function onSpeedClick(rate) {
     liveRefreshRevision += 1;
+    const saved = hasYouTubeControls() ? await saveSettings({ defaultSpeed: rate }) : false;
+    if (hasYouTubeControls() && !saved) return;
     const res = await sendToTab({ type: 'SET_SPEED', value: rate });
-    const wantsSave = hasYouTubeControls() && els.saveDefault.checked;
 
     if (res.ok) {
       live.speed = typeof res.speed === 'number' ? res.speed : rate;
       renderHeader();
       renderSpeed();
-    }
-
-    let saved = false;
-    if (wantsSave) {
-      saved = await saveSettings({ defaultSpeed: rate });
-      if (!saved) return; // saveSettings already showed the error
     }
 
     if (res.ok) {
@@ -313,13 +315,18 @@
         );
       } else {
         const text = `Speed set to ${fmtSpeed(live.speed)}`;
-        const suffix = saved ? ' and saved as default' : '';
+        const suffix = hasYouTubeControls() ? ' for this Chrome session' : '';
         setStatus(`${text}${suffix}${audioNote(live.speed)}.`, 'ok');
       }
-    } else if (saved) {
-      setStatus(`Saved ${fmtSpeed(rate)} as default. ${errorText(res)}`, 'info');
     } else {
-      showError(res);
+      if (hasYouTubeControls()) {
+        setStatus(
+          `${fmtSpeed(rate)} selected for this Chrome session. ${errorText(res)}`,
+          'info'
+        );
+      } else {
+        showError(res);
+      }
     }
   }
 
@@ -329,33 +336,28 @@
     liveRefreshRevision += 1;
 
     if (value === 'auto') {
-      // This extension does not force "Auto" on the current video. Instead
-      // Auto is stored as the default, which means "stop forcing a quality",
-      // and takes effect from the next video.
+      // Auto stops forcing quality for this and following videos this session.
       const saved = await saveSettings({ defaultQuality: 'auto' });
       if (saved) {
-        setStatus('Auto saved. YouTube picks the quality from the next video.', 'ok');
+        setStatus(
+          'Auto selected for this Chrome session. YouTube picks quality on future videos.',
+          'ok'
+        );
       }
       return;
     }
 
+    const saved = await saveSettings({ defaultQuality: value });
+    if (!saved) return;
     const res = await sendToTab({ type: 'SET_QUALITY', value });
-    const wantsSave = hasYouTubeControls() && els.saveDefault.checked;
 
     if (res.ok) {
       live.quality = res.applied;
       renderQuality();
     }
 
-    let saved = false;
-    if (wantsSave) {
-      // Save the requested level; the fallback rule runs again for each video.
-      saved = await saveSettings({ defaultQuality: value });
-      if (!saved) return;
-    }
-
     if (res.ok) {
-      const suffix = saved ? ' and saved as default' : '';
+      const suffix = ' for this Chrome session';
       if (res.fellBack) {
         setStatus(
           `${qualityLabel(value)} is not offered. Using ${qualityLabel(res.applied)}${suffix}.`,
@@ -364,10 +366,11 @@
       } else {
         setStatus(`Quality set to ${qualityLabel(res.applied)}${suffix}.`, 'ok');
       }
-    } else if (saved) {
-      setStatus(`Saved ${qualityLabel(value)} as default. ${errorText(res)}`, 'info');
     } else {
-      showError(res);
+      setStatus(
+        `${qualityLabel(value)} selected for this Chrome session. ${errorText(res)}`,
+        'info'
+      );
       renderQuality(); // put the dropdown back to what the player reports
     }
   }
@@ -402,12 +405,6 @@
 
     els.quality.addEventListener('change', onQualityChange);
 
-    // Remember the "also save as default" choice for next time (UI-only
-    // preference, so it lives in local storage rather than synced settings).
-    els.saveDefault.addEventListener('change', () => {
-      chrome.storage.local.set({ saveAsDefault: els.saveDefault.checked }).catch(() => {});
-    });
-
     // Optional broad access, requested only on click: lets the extension
     // inject into cross-origin frames (embedded players) on any site.
     els.embedGrant.addEventListener('click', async () => {
@@ -430,7 +427,19 @@
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== 'sync') return;
       let touched = false;
-      for (const key of Object.keys(DEFAULT_SETTINGS)) {
+      for (const key of ['autoYouTubeEnabled', 'smartMusicEnabled']) {
+        if (key in changes) {
+          settings = normalizeSettings({ ...settings, [key]: changes[key].newValue });
+          touched = true;
+        }
+      }
+      if (touched) renderAll();
+    });
+
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== 'session') return;
+      let touched = false;
+      for (const key of ['defaultSpeed', 'defaultQuality']) {
         if (key in changes) {
           settings = normalizeSettings({ ...settings, [key]: changes[key].newValue });
           touched = true;
@@ -549,13 +558,12 @@
 
   async function init() {
     try {
-      const [syncValues, localValues] = await Promise.all([
-        chrome.storage.sync.get(DEFAULT_SETTINGS),
-        chrome.storage.local.get({ saveAsDefault: false }),
+      const [syncValues, sessionValues] = await Promise.all([
+        chrome.storage.sync.get({ autoYouTubeEnabled: true, smartMusicEnabled: true }),
+        chrome.storage.session.get({ defaultSpeed: 1.5, defaultQuality: 'hd1080' }),
         detectTab(),
       ]);
-      settings = normalizeSettings(syncValues);
-      els.saveDefault.checked = !!localValues.saveAsDefault;
+      settings = normalizeSettings({ ...syncValues, ...sessionValues });
     } catch (_) {
       setStatus('Could not load saved settings. Showing defaults.', 'error');
     }

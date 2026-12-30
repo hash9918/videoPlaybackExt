@@ -15,14 +15,14 @@
   </header>
   <p id="site-line" class="site-line"></p>
 
-  <!-- 2. YouTube default settings (global; saved to chrome.storage.sync) -->
+  <!-- 2. YouTube automation settings -->
   <section class="card" aria-labelledby="yt-defaults-heading">
-    <h2 id="yt-defaults-heading" class="card-title">YouTube defaults</h2>
+    <h2 id="yt-defaults-heading" class="card-title">YouTube session settings</h2>
 
     <label class="row" id="auto-row">
       <span class="row-text">
-        <span class="row-title">Enable YouTube auto-defaults</span>
-        <span class="row-desc" id="auto-desc">Apply 1.5x and 1080p on youtube.com</span>
+        <span class="row-title">Enable YouTube auto settings</span>
+        <span class="row-desc" id="auto-desc">Apply 1.5x and 1080p for this Chrome session</span>
       </span>
       <span class="switch">
         <input type="checkbox" id="auto-toggle" role="switch">
@@ -59,13 +59,9 @@
       <button type="button" data-speed="4">4.0x</button>
       <button type="button" data-speed="5">5.0x</button>
       <button type="button" data-speed="6">6.0x</button>
+      <button type="button" data-speed="7">7.0x</button>
+      <button type="button" data-speed="8">8.0x</button>
     </div>
-
-    <!-- YouTube only: also store the chosen speed/quality as the new default -->
-    <label class="check" id="save-default-row" hidden>
-      <input type="checkbox" id="save-default">
-      <span>Also save as my YouTube default</span>
-    </label>
 
     <h2 class="card-title quality-title"><label for="quality-select">Video quality</label></h2>
     <select id="quality-select" class="select">

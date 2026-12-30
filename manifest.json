@@ -5,6 +5,10 @@
   "description": "Control video playback speed on any site. Auto 1.5x and 1080p on YouTube (1.0x for music).",
   "minimum_chrome_version": "111",
 
+  "background": {
+    "service_worker": "background.js"
+  },
+
   "permissions": ["storage", "activeTab", "scripting"],
   "host_permissions": [
     "*://www.youtube.com/*",
